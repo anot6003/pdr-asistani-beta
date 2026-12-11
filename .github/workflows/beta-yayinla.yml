@@ -1,0 +1,146 @@
+# PDR ASİSTANI BETA yayını. Bu dosya YALNIZ herkese açık "anot6003/pdr-asistani-beta" deposunda,
+# .github/workflows/beta-yayinla.yml olarak durur (kaynağı: gizli depodaki docs/beta-yayinla.yml).
+# Normal programın deposu (pdr-asistani-surumler) ve oradaki yayinla.yml'e DOKUNMAZ; kurulu normal
+# programlar betayı hiçbir zaman görmez.
+# Beta derlemesi: ad "PDR Asistanı Beta", kimlik ...pdrasistani.beta (ayrı veri klasörü),
+# güncellemeler bu deponun latest.json'undan, "Bana yaz" açık (VITE_BETA=1, --features beta).
+# Elle: Actions > "Beta yayınla" > Run workflow > sürüm (0.9.1, 0.9.2 ...).
+# Gerekli gizli değerler (bu depoda Settings > Secrets and variables > Actions), normal depodakilerle AYNI:
+#   TAURI_SIGNING_PRIVATE_KEY  güncelleme imza anahtarı
+#   KOD_TOKEN                  gizli kod deposunu okuyabilen erişim anahtarı
+name: Beta yayınla
+
+on:
+  workflow_dispatch:
+    inputs:
+      surum:
+        description: "Beta sürüm numarası (0.9.1, 0.9.2 ...) — her yayında büyümeli"
+        required: true
+      dal:
+        description: "Gizli kod deposunun hangi dalından derlensin (genelde main)"
+        required: false
+        default: "main"
+      notlar:
+        description: "Bu sürümde neler var (kısa)"
+        required: false
+        default: ""
+
+env:
+  SURUM_DEPOSU: ${{ github.repository }}
+  KOD_DEPOSU: anot6003/pdr-asistani-uygulama
+
+permissions:
+  contents: write
+
+jobs:
+  surum-ac:
+    runs-on: ubuntu-22.04
+    outputs:
+      id: ${{ steps.ac.outputs.id }}
+    steps:
+      - id: ac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SURUM: ${{ inputs.surum }}
+          NOTLAR: ${{ inputs.notlar }}
+          IMZA: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          KOD: ${{ secrets.KOD_TOKEN }}
+        run: |
+          [ -n "$KOD" ] || { echo "::error::KOD_TOKEN gizli değeri eksik (Settings > Secrets and variables > Actions)"; exit 1; }
+          [ -n "$IMZA" ] || { echo "::error::TAURI_SIGNING_PRIVATE_KEY gizli değeri eksik"; exit 1; }
+          # Güvenlik: beta asla normal programların güncelleme deposuna yayınlanmaz.
+          [ "$SURUM_DEPOSU" = "anot6003/pdr-asistani-beta" ] || { echo "::error::Bu iş akışı yalnız anot6003/pdr-asistani-beta deposunda çalışır"; exit 1; }
+          echo "$SURUM" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Sürüm 0.2.1 biçiminde olmalı"; exit 1; }
+          GOVDE="${NOTLAR:-PDR Asistanı Beta $SURUM}"
+          GOVDE="$GOVDE
+
+          Windows: .exe dosyası · Mac: .dmg (Apple Silicon: aarch64, Intel: x64)"
+          ID=$(gh api -X POST repos/$SURUM_DEPOSU/releases -f tag_name="v$SURUM" -f name="PDR Asistanı Beta $SURUM" -f body="$GOVDE" -F draft=true --jq .id)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
+  masaustu:
+    needs: surum-ac
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, args: "--bundles nsis --features beta --config src-tauri/tauri.beta.conf.json" }
+          - { os: macos-latest, args: "--target aarch64-apple-darwin --bundles app,dmg --features beta --config src-tauri/tauri.beta.conf.json", hedef: aarch64-apple-darwin }
+          - { os: macos-latest, args: "--target x86_64-apple-darwin --bundles app,dmg --features beta --config src-tauri/tauri.beta.conf.json", hedef: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VITE_BETA: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: anot6003/pdr-asistani-uygulama
+          token: ${{ secrets.KOD_TOKEN }}
+          ref: ${{ inputs.dal }}
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.hedef || '' }}
+      - name: Linux bağımlılıkları
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Beta ayar dosyası var mı
+        shell: bash
+        run: test -f src-tauri/tauri.beta.conf.json || { echo "::error::Bu dalda beta ayarı (src-tauri/tauri.beta.conf.json) yok"; exit 1; }
+      - run: npm ci
+      - name: Sürüm numarasını yaz
+        shell: bash
+        env: { SURUM: "${{ inputs.surum }}" }
+        run: |
+          node -e 'const f="src-tauri/tauri.conf.json",fs=require("fs"),c=JSON.parse(fs.readFileSync(f));c.version=process.env.SURUM;fs.writeFileSync(f,JSON.stringify(c,null,2))'
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        with:
+          releaseId: ${{ needs.surum-ac.outputs.id }}
+          releaseDraft: true
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }}
+
+  yayinla:
+    needs: [surum-ac, masaustu]
+    if: ${{ !cancelled() && needs.masaustu.result == 'success' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Güncelleme dosyası (latest.json)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.surum-ac.outputs.id }}
+          SURUM: ${{ inputs.surum }}
+          NOTLAR: ${{ inputs.notlar }}
+        run: |
+          gh api "repos/$SURUM_DEPOSU/releases/$ID/assets?per_page=100" > varliklar.json
+          if jq -e '.[] | select(.name == "latest.json")' varliklar.json > /dev/null; then echo "latest.json zaten var"; exit 0; fi
+          python3 - <<'PY'
+          import json, os, subprocess, datetime
+          v = json.load(open("varliklar.json"))
+          depo, surum = os.environ["SURUM_DEPOSU"], os.environ["SURUM"]
+          def imza(ad):
+              a = next((x for x in v if x["name"] == ad + ".sig"), None)
+              if not a: return None
+              return subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream", f"repos/{depo}/releases/assets/{a['id']}"], capture_output=True, text=True, check=True).stdout.strip()
+          def bul(son):
+              return next((x["name"] for x in v if x["name"].endswith(son)), None)
+          hedefler = {"windows-x86_64": bul("_x64-setup.exe"), "darwin-aarch64": bul("_aarch64.app.tar.gz"), "darwin-x86_64": bul("_x64.app.tar.gz")}
+          p = {}
+          for h, ad in hedefler.items():
+              s = ad and imza(ad)
+              if s: p[h] = {"signature": s, "url": f"https://github.com/{depo}/releases/download/v{surum}/{ad}"}
+          if not p: raise SystemExit("İmzalı güncelleme dosyası bulunamadı")
+          json.dump({"version": surum, "notes": os.environ.get("NOTLAR", ""), "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "platforms": p}, open("latest.json", "w"), ensure_ascii=False, indent=2)
+          print(open("latest.json").read())
+          PY
+          gh api -X POST "https://uploads.github.com/repos/$SURUM_DEPOSU/releases/$ID/assets?name=latest.json" -H "Content-Type: application/json" --input latest.json --jq .name
+      - name: Taslağı yayınla
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh api -X PATCH repos/$SURUM_DEPOSU/releases/${{ needs.surum-ac.outputs.id }} -F draft=false -F make_latest=true
